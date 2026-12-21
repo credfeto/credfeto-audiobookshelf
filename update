@@ -15,6 +15,14 @@ sudo firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address
 sudo firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address="192.168.0.0/16" port protocol="tcp" port="13378" accept'
 sudo firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address="172.16.0.0/20" port protocol="tcp" port="13378" accept'
 
+## LibriSync: only the two reverse proxies may connect, not the whole LAN
+for proxy in 192.168.140.250 192.168.140.251; do
+    sudo firewall-cmd --permanent --add-rich-rule="rule family=\"ipv4\" source address=\"${proxy}/32\" port protocol=\"tcp\" port=\"8383\" accept" || die "Failed to add firewall rule for LibriSync"
+done
+
+# --permanent rules only take effect after a reload
+sudo firewall-cmd --reload || die "Failed to reload firewall"
+
 
 # Create storage
 [ -d "/data/bookshelf" ] || sudo mkdir /data/bookshelf
@@ -23,6 +31,12 @@ sudo firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address
 [ -d "/data/bookshelf/audiobooks" ] || sudo mkdir /data/bookshelf/audiobooks
 [ -d "/data/bookshelf/books" ] || sudo mkdir /data/bookshelf/books
 [ -d "/data/bookshelf/podcasts" ] || sudo mkdir /data/bookshelf/podcasts
+
+# LibriSync /config holds the Audible device registration and store tokens
+# (secrets): root-only (0700), kept outside /data/bookshelf. Never read, copy
+# or back up its contents from here.
+[ -d "/data/librisync" ] || sudo mkdir /data/librisync
+sudo install -d -m 0700 -o root -g root /data/librisync/config || die "Failed to create LibriSync config folder"
 
 sudo docker volume create \
   --opt type=none \
@@ -53,6 +67,13 @@ sudo docker volume create \
   --opt o=bind \
   --opt device=/data/bookshelf/podcasts \
   bookshelf_podcasts
+
+sudo docker volume inspect librisync_config > /dev/null 2>&1 || \
+  sudo docker volume create \
+    --opt type=none \
+    --opt o=bind \
+    --opt device=/data/librisync/config \
+    librisync_config || die "Failed to create librisync_config volume"
 
 
 docker compose pull || die "Failed to pull images"

@@ -41,6 +41,43 @@ services:
       # ROUTER_BASE_PATH baked in at build time, not a runtime env var
       # against the stock image. Reverted in #10.
 
+  librisync:
+    container_name: librisync
+    restart: always
+    # Pinned on purpose: the project is young, so updates must be deliberate.
+    # Watchtower must not update it (label below); bump the tag by PR instead.
+    image: ghcr.io/promises/librisync-server:0.3.0
+    labels:
+      com.centurylinklabs.watchtower.enable: "false"
+    volumes:
+      # /config holds the Audible device registration and store tokens:
+      # secrets. Root-only on the host; nothing may read, copy or back it up.
+      - librisync_config:/config
+      - type: bind
+        source: /data/bookshelf/audiobooks
+        target: /audiobooks
+        bind:
+          create_host_path: true
+    ports:
+      - "8383:8383"
+    # The same check as the image's own HEALTHCHECK, stated here because
+    # runtimes that store the image in OCI format (podman) drop the image's.
+    healthcheck:
+      test: ["CMD", "librisync-server", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+    environment:
+      - TZ=Europe/London
+      # The existing library is root:root 755, so LibriSync runs as root to
+      # write into it (see README).
+      - PUID=0
+      - PGID=0
+      # Only the reverse proxies may set X-Forwarded-* headers.
+      - LIBRISYNC_TRUSTED_PROXIES=192.168.140.250,192.168.140.251
+      - LIBRISYNC_APPLICATION_URL=https://librisync.markridgwell.com
+
 volumes:
   bookshelf_config:
     name: bookshelf_config
@@ -56,4 +93,7 @@ volumes:
     external: true
   bookshelf_podcasts:
     name: bookshelf_podcasts
+    external: true
+  librisync_config:
+    name: librisync_config
     external: true

@@ -11,6 +11,7 @@ Please ADD ALL Changes to the UNRELEASED SECTION and not a specific release
 ## [Unreleased]
 ### Security
 ### Added
+- LibriSync Server downloads new Audible purchases into the Audiobookshelf library
 ### Fixed
 ### Changed
 - `./update` runs `docker compose up -d --remove-orphans`, so removed containers leave the host too
