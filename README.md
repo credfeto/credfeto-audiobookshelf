@@ -1,6 +1,6 @@
 # credfeto-audiobookshelf
 
-Docker configuration for audio booksheld
+Docker configuration for Audiobookshelf, and LibriSync Server, which downloads new Audible purchases into its library.
 
 ## Configuration
 
@@ -22,3 +22,96 @@ The default runs hourly, on the hour. To update at a different time on a host, f
 ```sh
 WATCHTOWER_SCHEDULE="0 30 3 * * *"
 ```
+
+## LibriSync Server
+
+[LibriSync Server][librisync] (GPL-3.0) downloads new Audible purchases into the Audiobookshelf library, replacing Libation.
+It runs as the `librisync` service, image `ghcr.io/promises/librisync-server`, pinned to a version.
+Watchtower does not update it (`com.centurylinklabs.watchtower.enable=false`): the project is young, so bump the tag in `docker-compose.yml` by PR.
+
+| Setting                     | Value                                    | Why                                                                               |
+| --------------------------- | ---------------------------------------- | --------------------------------------------------------------------------------- |
+| Port                        | `8383`                                   | Reachable only from the reverse proxies (firewalld rules in `./update`).          |
+| `/config`                   | `librisync_config` volume                | Secrets: see below.                                                               |
+| `/audiobooks`               | `/data/bookshelf/audiobooks`             | The same folder Audiobookshelf mounts as `/audiobooks`.                           |
+| `PUID` / `PGID`             | `0` / `0`                                | The existing library is `root:root` 755, so the service writes into it as root.   |
+| `LIBRISYNC_TRUSTED_PROXIES` | `192.168.140.250,192.168.140.251`        | Only the proxies may set `X-Forwarded-*` headers.                                 |
+| `LIBRISYNC_APPLICATION_URL` | `https://librisync.markridgwell.com`     | The public URL used in links; overrides Settings, General, External URL.          |
+| `TZ`                        | `Europe/London`                          | Used for the back-fill time window.                                               |
+
+Running as root avoids changing the ownership of the existing library.
+The alternative is to give the library to a dedicated uid and set `PUID`/`PGID` to it; that means a recursive `chown` of the whole library first.
+
+### `/config` is secret and root-only
+
+`/config` holds the Audible device registration and the store tokens, LibriSync's own API key and the Audiobookshelf API key given to it.
+These are secrets.
+
+- `./update` creates it at `/data/librisync/config`, owned by `root:root` with mode `0700`, outside `/data/bookshelf`, and binds it to the external `librisync_config` volume.
+- Nothing in this repository, `./update` included, reads, copies, prints or backs up its contents.
+  LibriSync's own documentation suggests backing it up before upgrades; that is a manual decision for the host's owner, never automated from here.
+- No secret is set in `docker-compose.yml`, `.env` or the environment: the Audible sign-in happens in the web UI.
+
+### First start
+
+1. `./update` creates the folder, volume and firewall rules and starts the container.
+2. On first start the server prints a one-time setup code to its log, until the admin user exists.
+   Read it with `docker logs librisync`, open the UI and create the admin user straight away.
+   The code also goes to the host's log shipping (journal), so claim the server promptly.
+3. Do the following in the UI **before adding the Audible account**.
+
+#### Settings, Back-fill: OFF
+
+Turn **Settings, Back-fill, "Back-fill the existing library"** OFF and save, before adding the account.
+
+The existing library (about 406 GB) came from Libation, and LibriSync cannot recognise it.
+Back-fill would download every book again into a second layout, and that would not fit on the disk.
+A new account copies the global back-fill setting when it is added, and the first sync treats everything already owned as the existing library.
+So with back-fill off, only purchases made after the account is added are downloaded.
+
+After adding the account, check that **"Back-fill old library"** is also OFF on the account's card under **Accounts**.
+
+#### Settings, Media: folder template and format
+
+- **Output format**: M4B.
+- **Folder for books in a series** and **Folder for standalone books**: the same template, matching Libation's layout.
+
+Libation's default folder template is `<title short> [<id>]`, one folder per book with no author folder, and the file is `<title> [<id>].m4b`.
+The matching LibriSync template, with the books under `audible/` in the library, is:
+
+```text
+audible/{title} [{asin}]
+```
+
+If the Libation books sit directly in the library folder instead, drop the `audible/` prefix: `{title} [{asin}]`.
+
+**Check this against the existing `audible/` folders before the first download.**
+It was written from Libation's documented default, not from the host's library, and Libation's template may have been changed.
+Known differences from Libation's default:
+
+- Libation's `<title short>` stops at the first colon; LibriSync's `{title}` keeps the whole title and turns a colon followed by a space into a spaced hyphen.
+- LibriSync names the file `{title}.m4b`, without Libation's `[ASIN]` suffix. Audiobookshelf does not mind.
+
+Available tokens: `{author}`, `{authors}`, `{title}`, `{subtitle}`, `{series}`, `{seriesSequence}`, `{year}`, `{narrator}`, `{asin}`, `{provider}`.
+Literal text such as `audible/` and the brackets is allowed; each template must contain `{title}`.
+
+#### Accounts: add Audible
+
+**Accounts, Add account, Audible**, choose the country, then **Sign in with a code**.
+The sign-in happens on Amazon's own code page, so no password reaches the server.
+
+#### Connect: Audiobookshelf library scan
+
+Add an **Audiobookshelf** notification so each imported book triggers a library scan:
+
+- URL: `http://audiobookshelf:80/audiobookshelf` (the two services share the compose network; Audiobookshelf serves under `/audiobookshelf`), or the host port `13378`.
+- API key: an Audiobookshelf API key, entered in the UI only.
+- Library: pick the "Audible" library from the list.
+- Path prefix: leave empty; both containers mount the library at `/audiobooks`.
+
+### Updating LibriSync
+
+Read the [LibriSync changelog][librisync-changelog], change the tag in `docker-compose.yml` by PR, then `./update` on the host.
+
+[librisync]: https://github.com/Promises/librisync-server
+[librisync-changelog]: https://github.com/Promises/librisync-server/blob/main/CHANGELOG.md
