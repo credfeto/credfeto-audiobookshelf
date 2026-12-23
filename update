@@ -1,4 +1,5 @@
 #! /bin/sh
+BASEDIR=$(dirname "$(readlink -f "$0")")
 
 die() {
     echo
@@ -78,3 +79,70 @@ sudo docker volume inspect librisync_config > /dev/null 2>&1 || \
 
 docker compose pull || die "Failed to pull images"
 docker compose up -d --remove-orphans || die "Failed to start containers"
+
+
+# --- NAS backup (backup/audiobookshelf-nas-backup); see README.md, "NAS backup".
+env_value() {
+    [ -f "$BASEDIR/.env" ] || return 0
+    grep -E "^[[:space:]]*$1[[:space:]]*=" "$BASEDIR/.env" | tail -n 1 | cut -d= -f2- | sed 's/^[[:space:]]*//;s/[[:space:]]*$//;s/^"//;s/"$//'
+}
+
+# The folder behind a docker volume: the backup reads the folders, not the
+# volumes, so it never has to talk to docker.
+volume_dir() {
+    # Runs in $(...), so report on stderr: die's stdout would be captured.
+    DIR=$(sudo docker volume inspect -f '{{ .Options.device }}' "$1") || {
+        echo "Failed to read the folder of the $1 volume" >&2
+        return 1
+    }
+    [ -n "$DIR" ] || {
+        echo "The $1 volume has no folder (Options.device)" >&2
+        return 1
+    }
+    readlink -f "$DIR"
+}
+
+NAS_KEY="$BASEDIR/ssh/id_abs_nas"
+if [ ! -f "$NAS_KEY" ]; then
+    install -d -m 700 "$BASEDIR/ssh" || die "Failed to create $BASEDIR/ssh"
+    ssh-keygen -q -t ed25519 -N '' -C "audiobookshelf-nas-backup@$(uname -n)" -f "$NAS_KEY" || die "Failed to create the NAS backup key"
+fi
+
+ABS_LIBRARY_DIR=$(volume_dir bookshelf_audiobooks) || exit 1
+ABS_METADATA_DIR=$(volume_dir bookshelf_metadata) || exit 1
+ABS_CONFIG_DIR=$(volume_dir bookshelf_config) || exit 1
+ABS_BOOKS_DIR=$(volume_dir bookshelf_books) || exit 1
+ABS_PODCASTS_DIR=$(volume_dir bookshelf_podcasts) || exit 1
+LIBRISYNC_CONFIG_DIR=$(volume_dir librisync_config) || exit 1
+# Defaults: keep in sync with backup/audiobookshelf-nas-backup.
+ABS_NAS_HOST=$(env_value ABS_NAS_HOST)
+ABS_NAS_USER=$(env_value ABS_NAS_USER)
+ABS_NAS_PATH=$(env_value ABS_NAS_PATH)
+
+sudo install -m 755 "$BASEDIR/backup/audiobookshelf-nas-backup" /usr/local/bin/audiobookshelf-nas-backup || die "Failed to install the NAS backup script"
+sudo install -d -m 755 /etc/credfeto-audiobookshelf || die "Failed to create /etc/credfeto-audiobookshelf"
+printf 'ABS_LIBRARY_DIR=%s\nABS_METADATA_DIR=%s\nABS_CONFIG_DIR=%s\nABS_BOOKS_DIR=%s\nABS_PODCASTS_DIR=%s\nLIBRISYNC_CONFIG_DIR=%s\nABS_NAS_HOST=%s\nABS_NAS_USER=%s\nABS_NAS_PATH=%s\n' \
+    "$ABS_LIBRARY_DIR" \
+    "$ABS_METADATA_DIR" \
+    "$ABS_CONFIG_DIR" \
+    "$ABS_BOOKS_DIR" \
+    "$ABS_PODCASTS_DIR" \
+    "$LIBRISYNC_CONFIG_DIR" \
+    "${ABS_NAS_HOST:-192.168.220.18}" \
+    "${ABS_NAS_USER:-bk-abs}" \
+    "${ABS_NAS_PATH:-/volume2/Audiobooks}" |
+    sudo tee /etc/credfeto-audiobookshelf/audiobookshelf-nas-backup.env > /dev/null || die "Failed to write the NAS backup settings"
+sed -e "s|@REPO_DIR@|$BASEDIR|" \
+    -e "s|@SOURCE_DIRS@|$ABS_LIBRARY_DIR $ABS_METADATA_DIR $ABS_CONFIG_DIR $ABS_BOOKS_DIR $ABS_PODCASTS_DIR $LIBRISYNC_CONFIG_DIR|" \
+    "$BASEDIR/systemd/audiobookshelf-nas-backup.service" |
+    sudo tee /etc/systemd/system/audiobookshelf-nas-backup.service > /dev/null || die "Failed to install audiobookshelf-nas-backup.service"
+sudo install -m 644 "$BASEDIR/systemd/audiobookshelf-nas-backup.timer" /etc/systemd/system/audiobookshelf-nas-backup.timer || die "Failed to install audiobookshelf-nas-backup.timer"
+sudo systemctl daemon-reload || die "Failed to reload systemd"
+sudo systemctl enable audiobookshelf-nas-backup.timer > /dev/null 2>&1 || die "Failed to enable audiobookshelf-nas-backup.timer"
+# restart, not just enable --now: an already-active timer keeps its old
+# schedule otherwise.
+sudo systemctl restart audiobookshelf-nas-backup.timer || die "Failed to start audiobookshelf-nas-backup.timer"
+
+echo
+echo "NAS backup public key (add it to ${ABS_NAS_USER:-bk-abs}'s authorized_keys on the NAS):"
+cat "$NAS_KEY.pub"

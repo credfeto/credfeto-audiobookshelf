@@ -11,6 +11,7 @@ Please ADD ALL Changes to the UNRELEASED SECTION and not a specific release
 ## [Unreleased]
 ### Security
 ### Added
+- Audiobookshelf and LibriSync are backed up to the NAS (nas-02) whenever it is online
 - LibriSync Server downloads new Audible purchases into the Audiobookshelf library
 ### Fixed
 ### Changed

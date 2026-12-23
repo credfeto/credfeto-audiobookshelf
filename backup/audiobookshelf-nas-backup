@@ -1,0 +1,227 @@
+#!/bin/sh
+
+# Copies Audiobookshelf and LibriSync to the NAS (nas-02) whenever it is
+# online. The NAS only powers on on Saturdays, so most runs find it off and
+# stop after a 5 second probe. nas-02 replicates the share to nas-01 itself.
+#
+# Runs as root from audiobookshelf-nas-backup.timer (every 30 minutes), which
+# ../update installs. Root, because the files belong to the containers. The
+# settings, including the folders behind the docker volumes (read by ../update
+# with docker volume inspect), come from the unit's EnvironmentFile; the SSH
+# key comes from the unit's LoadCredential=.
+#
+# Each run:
+#   1. stops if the last successful run was less than 6 hours ago, so the
+#      copy runs once per Saturday window, not every 30 minutes;
+#   2. stops with "NAS offline, skipped" (exit 0) if the NAS does not accept
+#      a TCP connection on port 22 within 5 seconds;
+#   3. takes a consistent copy of each live SQLite database (WAL mode, so the
+#      files can't be copied as they are) into a root-only staging folder;
+#   4. rsyncs everything to ABS_NAS_USER@ABS_NAS_HOST:ABS_NAS_PATH/:
+#        Library/                  the audiobooks library
+#        Audiobookshelf/metadata/  (includes Audiobookshelf's own backups)
+#        Audiobookshelf/config/    (absdatabase.sqlite from the staging copy)
+#        Audiobookshelf/books/, Audiobookshelf/podcasts/
+#        LibriSync/config/         (its databases from the staging copies;
+#                                  cache/, logs/ and work/ are not copied)
+#      Nothing is ever deleted on the NAS (no --delete). Only a complete run
+#      stamps the last-success file, so an interrupted first copy resumes on
+#      the next run (--partial).
+#
+# The LibriSync config holds the Audible registration, a secret: this script
+# never prints file contents or database rows.
+
+set -eu
+
+die() {
+    if [ -t 2 ]; then
+        printf '\n\033[31m✗\033[0m %s\n' "$*" >&2
+    else
+        printf '\n✗ %s\n' "$*" >&2
+    fi
+    exit 1
+}
+
+success() {
+    if [ -t 1 ]; then
+        printf '\n\033[32m✓\033[0m %s\n' "$*"
+    else
+        printf '\n✓ %s\n' "$*"
+    fi
+}
+
+info() {
+    if [ -t 1 ]; then
+        printf '\n\033[32m→\033[0m %s\n' "$*"
+    else
+        printf '\n→ %s\n' "$*"
+    fi
+}
+
+[ "$(id -u)" -eq 0 ] || die "must run as root"
+
+# Defaults match ../update, which writes the values into the EnvironmentFile.
+NAS_HOST="${ABS_NAS_HOST:-192.168.220.18}"
+NAS_USER="${ABS_NAS_USER:-bk-abs}"
+NAS_PATH="${ABS_NAS_PATH:-/volume2/Audiobooks}"
+
+# The folders behind the docker volumes; ../update reads them with
+# docker volume inspect.
+for SETTING in ABS_LIBRARY_DIR ABS_METADATA_DIR ABS_CONFIG_DIR ABS_BOOKS_DIR ABS_PODCASTS_DIR LIBRISYNC_CONFIG_DIR; do
+    eval "DIR=\${${SETTING}:-}"
+    [ -n "${DIR}" ] || die "${SETTING} is not set; run ./update"
+    [ -d "${DIR}" ] || die "${SETTING} ${DIR} is not a directory"
+done
+
+STATE_DIR="${STATE_DIRECTORY:-/var/lib/audiobookshelf-nas-backup}"
+LAST_SUCCESS_FILE="${STATE_DIR}/last-success"
+KNOWN_HOSTS="${STATE_DIR}/known_hosts"
+STAGING="${STATE_DIR}/staging"
+KEY="${CREDENTIALS_DIRECTORY:-/nonexistent}/id_abs_nas"
+MIN_INTERVAL_SECONDS=21600
+PROBE_TIMEOUT_SECONDS=5
+
+# The live SQLite databases: copied through sqlite3's backup API, never as
+# files. Space-separated names, relative to their config folder.
+ABS_DATABASES="absdatabase.sqlite"
+LIBRISYNC_DATABASES="librisync.db server.db"
+
+# --- 1. At most one copy per 6 hours.
+NOW="$(date +%s)"
+LAST="$(cat "${LAST_SUCCESS_FILE}" 2> /dev/null || true)"
+case "${LAST}" in
+    '' | *[!0-9]*) LAST=0 ;;
+esac
+if [ $((NOW - LAST)) -lt "${MIN_INTERVAL_SECONDS}" ]; then
+    info "Last successful run less than 6 hours ago, skipped"
+    exit 0
+fi
+
+# --- 2. Is the NAS up? A plain TCP connect, so a NAS that is off is not
+# confused with an SSH or rsync failure.
+if ! python3 -c 'import socket, sys; socket.create_connection((sys.argv[1], 22), float(sys.argv[2])).close()' \
+    "${NAS_HOST}" "${PROBE_TIMEOUT_SECONDS}" > /dev/null 2>&1; then
+    info "NAS offline, skipped"
+    exit 0
+fi
+
+[ -r "${KEY}" ] || die "SSH key ${KEY} is missing; run ./update"
+
+# --- 3. Consistent copies of the databases, into a root-only (0700) staging
+# folder that is emptied before and after every run.
+umask 077
+rm -rf "${STAGING}"
+trap 'rm -rf "${STAGING}"' EXIT
+install -d -m 700 "${STAGING}" "${STAGING}/skeleton" "${STAGING}/abs" "${STAGING}/librisync" ||
+    die "Failed to create the staging folder ${STAGING}"
+
+# Copies the database $1 into $2 with sqlite3's online backup: a consistent
+# snapshot even while the service writes to it. The source is opened
+# read-only (the unit sees the folders read-only); the copy is switched out
+# of WAL mode so it is one file. Prints nothing about the contents.
+#
+# A read-only connection to a WAL database needs its -shm file. While the
+# service runs it exists; when the service is stopped, SQLite has removed
+# the -wal and -shm files and everything is in the main file, so the file is
+# opened as immutable instead. If a -wal file appears meanwhile (the service
+# started), that copy is not trusted and the run fails, to retry later.
+copy_database() {
+    python3 - "$1" "$2" << 'PYTHON'
+import os
+import sqlite3
+import sys
+import urllib.parse
+
+path = sys.argv[1]
+uri = "file:" + urllib.parse.quote(path) + "?mode=ro"
+idle = not os.path.exists(path + "-wal") and not os.path.exists(path + "-shm")
+if idle:
+    uri += "&immutable=1"
+source = sqlite3.connect(uri, uri=True)
+target = sqlite3.connect(sys.argv[2])
+try:
+    source.backup(target)
+    target.execute("PRAGMA journal_mode=DELETE").fetchall()
+finally:
+    target.close()
+    source.close()
+if idle and os.path.exists(path + "-wal"):
+    sys.exit("the database was opened while it was being copied")
+PYTHON
+}
+
+# Stages each database in $2 (names in $3) into $1, and prints rsync
+# --exclude options that keep the live files and their -wal/-shm/-journal
+# companions out of the plain copy.
+stage_databases() {
+    TARGET="$1"
+    SOURCE="$2"
+    for NAME in $3; do
+        if [ -f "${SOURCE}/${NAME}" ]; then
+            copy_database "${SOURCE}/${NAME}" "${TARGET}/${NAME}" ||
+                die "Failed to take a consistent copy of ${SOURCE}/${NAME}"
+        else
+            info "${SOURCE}/${NAME} does not exist, not copied"
+        fi
+    done
+}
+
+stage_databases "${STAGING}/abs" "${ABS_CONFIG_DIR}" "${ABS_DATABASES}"
+stage_databases "${STAGING}/librisync" "${LIBRISYNC_CONFIG_DIR}" "${LIBRISYNC_DATABASES}"
+
+# --- 4. Copy.
+# -F none: root's home is hidden by ProtectHome, and no user ssh config should
+# apply anyway. The NAS's host key is learned on the first run and checked on
+# every later one.
+SSH="ssh -F none -i ${KEY} -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=${KNOWN_HOSTS} -o ConnectTimeout=${PROBE_TIMEOUT_SECONDS} -o ServerAliveInterval=30 -o ServerAliveCountMax=4"
+REMOTE="${NAS_USER}@${NAS_HOST}:${NAS_PATH}"
+
+# Runs one rsync to $REMOTE/$1 (the rest are rsync arguments). Exit 24
+# (source files vanished mid-run, e.g. a book moved) counts as success.
+copy() {
+    DESTINATION="$1"
+    shift
+    RC=0
+    rsync -a --partial --inplace --no-owner --no-group -e "${SSH}" "$@" "${REMOTE}/${DESTINATION}" || RC=$?
+    case "${RC}" in
+        0) ;;
+        24) info "Some source files vanished while copying to ${REMOTE}/${DESTINATION}" ;;
+        *) die "rsync to ${REMOTE}/${DESTINATION} failed (exit ${RC}); will retry on the next run" ;;
+    esac
+}
+
+# The destination folders first: rsync creates only the last folder of a path.
+mkdir -p "${STAGING}/skeleton/Library" "${STAGING}/skeleton/LibriSync/config" \
+    "${STAGING}/skeleton/Audiobookshelf/metadata" "${STAGING}/skeleton/Audiobookshelf/config" \
+    "${STAGING}/skeleton/Audiobookshelf/books" "${STAGING}/skeleton/Audiobookshelf/podcasts"
+copy "" "${STAGING}/skeleton/"
+
+# The small, most important parts first; the library (hundreds of GB) last.
+# Each live database and its companions are excluded from the plain copy, and
+# the staged copy goes after it.
+info "Copying the Audiobookshelf config to ${REMOTE}/Audiobookshelf/config/"
+set --
+for NAME in ${ABS_DATABASES}; do
+    set -- "$@" "--exclude=/${NAME}" "--exclude=/${NAME}-wal" "--exclude=/${NAME}-shm" "--exclude=/${NAME}-journal"
+done
+copy Audiobookshelf/config/ "$@" "${ABS_CONFIG_DIR}/"
+copy Audiobookshelf/config/ "${STAGING}/abs/"
+
+info "Copying the LibriSync config to ${REMOTE}/LibriSync/config/"
+set -- --exclude=/cache/ --exclude=/logs/ --exclude=/work/
+for NAME in ${LIBRISYNC_DATABASES}; do
+    set -- "$@" "--exclude=/${NAME}" "--exclude=/${NAME}-wal" "--exclude=/${NAME}-shm" "--exclude=/${NAME}-journal"
+done
+copy LibriSync/config/ "$@" "${LIBRISYNC_CONFIG_DIR}/"
+copy LibriSync/config/ "${STAGING}/librisync/"
+
+info "Copying the Audiobookshelf metadata, books and podcasts to ${REMOTE}/Audiobookshelf/"
+copy Audiobookshelf/metadata/ "${ABS_METADATA_DIR}/"
+copy Audiobookshelf/books/ "${ABS_BOOKS_DIR}/"
+copy Audiobookshelf/podcasts/ "${ABS_PODCASTS_DIR}/"
+
+info "Copying the library to ${REMOTE}/Library/"
+copy Library/ "${ABS_LIBRARY_DIR}/"
+
+printf '%s\n' "${NOW}" > "${LAST_SUCCESS_FILE}"
+success "Copied to ${REMOTE}/"
