@@ -14,6 +14,7 @@ Please ADD ALL Changes to the UNRELEASED SECTION and not a specific release
 - Audiobookshelf and LibriSync are backed up to the NAS (nas-02) whenever it is online
 - LibriSync Server downloads new Audible purchases into the Audiobookshelf library
 ### Fixed
+- NAS backup reads the library from the compose bind mount, not the bookshelf_audiobooks volume (#29)
 ### Changed
 - `./update` runs `docker compose up -d --remove-orphans`, so removed containers leave the host too
 - Watchtower updates on a WATCHTOWER_SCHEDULE cron (default hourly) and removes superseded images

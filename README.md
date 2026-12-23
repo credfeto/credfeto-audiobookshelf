@@ -125,11 +125,11 @@ Each run:
 3. Takes a consistent copy of each live SQLite database (`absdatabase.sqlite`, `librisync.db`, `server.db`, all in WAL mode) with SQLite's backup API, into a root-only (0700) staging folder under the state directory, emptied before and after every run.
 4. Runs `rsync -a --partial --inplace --no-owner --no-group` over SSH to `ABS_NAS_USER@ABS_NAS_HOST:ABS_NAS_PATH/`.
 
-What is copied, from the folders behind the docker volumes (`./update` reads them with `docker volume inspect`):
+What is copied, from the folders behind the docker volumes (`./update` reads them with `docker volume inspect`) and the library bind mount (read from `docker compose config`):
 
 | Source                                                                           | NAS folder                                          |
 | -------------------------------------------------------------------------------- | --------------------------------------------------- |
-| `bookshelf_audiobooks`, the audiobooks library                                   | `Library/`                                          |
+| the library, the `/audiobooks` bind mount in `docker-compose.yml`                | `Library/`                                          |
 | `bookshelf_metadata`, with Audiobookshelf's own backups                          | `Audiobookshelf/metadata/`                          |
 | `bookshelf_config` (the staged `absdatabase.sqlite`)                             | `Audiobookshelf/config/`                            |
 | `bookshelf_books`, `bookshelf_podcasts`                                          | `Audiobookshelf/books/`, `Audiobookshelf/podcasts/` |
@@ -138,6 +138,8 @@ What is copied, from the folders behind the docker volumes (`./update` reads the
 The live database files and their `-wal`, `-shm` and `-journal` files are never copied; the staged copies take their place.
 Nothing is ever deleted on the NAS: a file removed here stays in the backup.
 Exit code 24 (files vanished during the copy) counts as success.
+
+The `bookshelf_audiobooks` volume is no longer used by any service (both containers bind-mount the library folder directly); `./update` still creates it, and it can be left in place.
 Only a complete run stamps `last-success`, so a first copy that doesn't finish in one Saturday window resumes on the next run (`--partial`).
 
 Settings in `.env` (optional; the defaults apply when they are unset):
