@@ -95,11 +95,43 @@ volume_dir() {
         echo "Failed to read the folder of the $1 volume" >&2
         return 1
     }
+    # An old volume can carry a mount option glued onto the device string
+    # ("/data/x,bind-propagation=rshared"): keep only the path before it.
+    DIR=${DIR%%,*}
     [ -n "$DIR" ] || {
         echo "The $1 volume has no folder (Options.device)" >&2
         return 1
     }
-    readlink -f "$DIR"
+    DIR=$(readlink -f "$DIR") && [ -d "$DIR" ] || {
+        echo "The folder of the $1 volume ($DIR) is not a directory" >&2
+        return 1
+    }
+    printf '%s\n' "$DIR"
+}
+
+# The host folder bind-mounted at /audiobooks in the audiobookshelf service,
+# as docker-compose.yml says: the library is a direct bind mount, not a volume.
+library_dir() {
+    DIR=$(docker compose config --format json | python3 -c '
+import json, sys
+config = json.load(sys.stdin)
+for mount in config["services"]["audiobookshelf"].get("volumes", []):
+    if mount.get("type") == "bind" and mount.get("target") == "/audiobooks":
+        print(mount["source"])
+        break
+') || {
+        echo "Failed to read the audiobooks bind mount from docker-compose.yml" >&2
+        return 1
+    }
+    [ -n "$DIR" ] || {
+        echo "docker-compose.yml has no bind mount at /audiobooks for audiobookshelf" >&2
+        return 1
+    }
+    DIR=$(readlink -f "$DIR") && [ -d "$DIR" ] || {
+        echo "The audiobooks library folder ($DIR) is not a directory" >&2
+        return 1
+    }
+    printf '%s\n' "$DIR"
 }
 
 NAS_KEY="$BASEDIR/ssh/id_abs_nas"
@@ -108,7 +140,7 @@ if [ ! -f "$NAS_KEY" ]; then
     ssh-keygen -q -t ed25519 -N '' -C "audiobookshelf-nas-backup@$(uname -n)" -f "$NAS_KEY" || die "Failed to create the NAS backup key"
 fi
 
-ABS_LIBRARY_DIR=$(volume_dir bookshelf_audiobooks) || exit 1
+ABS_LIBRARY_DIR=$(library_dir) || exit 1
 ABS_METADATA_DIR=$(volume_dir bookshelf_metadata) || exit 1
 ABS_CONFIG_DIR=$(volume_dir bookshelf_config) || exit 1
 ABS_BOOKS_DIR=$(volume_dir bookshelf_books) || exit 1
