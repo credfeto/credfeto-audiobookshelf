@@ -51,7 +51,7 @@ services:
       com.centurylinklabs.watchtower.enable: "false"
     volumes:
       # /config holds the Audible device registration and store tokens:
-      # secrets. Root-only on the host; nothing may read, copy or back it up.
+      # secrets. Root-only on the host; only the NAS backup copies it (README).
       - librisync_config:/config
       - type: bind
         source: /data/bookshelf/audiobooks

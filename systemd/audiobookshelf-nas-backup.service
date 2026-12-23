@@ -1,0 +1,33 @@
+[Unit]
+Description=Copy Audiobookshelf and LibriSync to the NAS when it is online
+Wants=network-online.target
+After=network-online.target
+
+# ../update installs this with the @...@ placeholders filled in.
+[Service]
+Type=oneshot
+# Root: the files belong to the containers, and the LibriSync config is
+# root-only.
+User=root
+ExecStart=/usr/local/bin/audiobookshelf-nas-backup
+EnvironmentFile=/etc/credfeto-audiobookshelf/audiobookshelf-nas-backup.env
+LoadCredential=id_abs_nas:@REPO_DIR@/ssh/id_abs_nas
+# last-success, known_hosts and the database staging folder.
+StateDirectory=audiobookshelf-nas-backup
+StateDirectoryMode=0700
+UMask=0077
+# The first copy is several hundred GB: never kill a run for taking too long.
+TimeoutStartSec=infinity
+Nice=10
+IOSchedulingClass=idle
+ProtectSystem=strict
+ReadOnlyPaths=@SOURCE_DIRS@
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+NoNewPrivileges=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictRealtime=true
+RestrictSUIDSGID=true

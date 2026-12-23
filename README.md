@@ -48,8 +48,8 @@ The alternative is to give the library to a dedicated uid and set `PUID`/`PGID` 
 These are secrets.
 
 - `./update` creates it at `/data/librisync/config`, owned by `root:root` with mode `0700`, outside `/data/bookshelf`, and binds it to the external `librisync_config` volume.
-- Nothing in this repository, `./update` included, reads, copies, prints or backs up its contents.
-  LibriSync's own documentation suggests backing it up before upgrades; that is a manual decision for the host's owner, never automated from here.
+- The [NAS backup](#nas-backup) copies it, root-only, to a NAS share that only the backup user can read; nothing in this repository prints its contents.
+  Its databases are copied through SQLite's backup API, never as live files.
 - No secret is set in `docker-compose.yml`, `.env` or the environment: the Audible sign-in happens in the web UI.
 
 ### First start
@@ -112,6 +112,72 @@ Add an **Audiobookshelf** notification so each imported book triggers a library 
 ### Updating LibriSync
 
 Read the [LibriSync changelog][librisync-changelog], change the tag in `docker-compose.yml` by PR, then `./update` on the host.
+
+## NAS backup
+
+`audiobookshelf-nas-backup.timer` runs `backup/audiobookshelf-nas-backup` every 30 minutes.
+It copies Audiobookshelf and LibriSync to the NAS (nas-02) whenever it is online, so the copy runs on Saturdays, when the NAS is powered on.
+nas-02 replicates the share to nas-01 itself (Snapshot Replication), so only nas-02 is copied to.
+Each run:
+
+1. Skips straight away if the last successful copy was less than 6 hours ago (`/var/lib/audiobookshelf-nas-backup/last-success`), so it copies once per Saturday window.
+2. Tries a TCP connection to the NAS on port 22, with a 5 second timeout. If that fails, it logs `NAS offline, skipped` and exits successfully.
+3. Takes a consistent copy of each live SQLite database (`absdatabase.sqlite`, `librisync.db`, `server.db`, all in WAL mode) with SQLite's backup API, into a root-only (0700) staging folder under the state directory, emptied before and after every run.
+4. Runs `rsync -a --partial --inplace --no-owner --no-group` over SSH to `ABS_NAS_USER@ABS_NAS_HOST:ABS_NAS_PATH/`.
+
+What is copied, from the folders behind the docker volumes (`./update` reads them with `docker volume inspect`):
+
+| Source                                                                           | NAS folder                                          |
+| -------------------------------------------------------------------------------- | --------------------------------------------------- |
+| `bookshelf_audiobooks`, the audiobooks library                                   | `Library/`                                          |
+| `bookshelf_metadata`, with Audiobookshelf's own backups                          | `Audiobookshelf/metadata/`                          |
+| `bookshelf_config` (the staged `absdatabase.sqlite`)                             | `Audiobookshelf/config/`                            |
+| `bookshelf_books`, `bookshelf_podcasts`                                          | `Audiobookshelf/books/`, `Audiobookshelf/podcasts/` |
+| `librisync_config` (the staged databases), without `cache/`, `logs/` and `work/` | `LibriSync/config/`                                 |
+
+The live database files and their `-wal`, `-shm` and `-journal` files are never copied; the staged copies take their place.
+Nothing is ever deleted on the NAS: a file removed here stays in the backup.
+Exit code 24 (files vanished during the copy) counts as success.
+Only a complete run stamps `last-success`, so a first copy that doesn't finish in one Saturday window resumes on the next run (`--partial`).
+
+Settings in `.env` (optional; the defaults apply when they are unset):
+
+| Setting        | Default               | Meaning                                     |
+| -------------- | --------------------- | ------------------------------------------- |
+| `ABS_NAS_HOST` | `192.168.220.18`      | The NAS                                     |
+| `ABS_NAS_USER` | `bk-abs`              | The DSM user, with access to the share only |
+| `ABS_NAS_PATH` | `/volume2/Audiobooks` | Where the copy goes                         |
+
+`./update` installs and enables the units.
+The first time, it creates the SSH key `ssh/id_abs_nas` (ed25519, never committed) and prints its public half.
+Add that line to `bk-abs`'s `~/.ssh/authorized_keys` on the NAS.
+The service passes the key in with `LoadCredential=` and learns the NAS's host key on its first connection (`/var/lib/audiobookshelf-nas-backup/known_hosts`).
+To print the public key again: `cat ssh/id_abs_nas.pub`.
+
+To run it by hand (the 6-hour rule still applies; delete `/var/lib/audiobookshelf-nas-backup/last-success` to force a copy) and see the result:
+
+```sh
+sudo systemctl start audiobookshelf-nas-backup
+sudo journalctl -u audiobookshelf-nas-backup --since -1h
+```
+
+The service runs as root, because the files belong to the containers and the LibriSync config is root-only, with the file system read-only apart from its state directory.
+A run has no time limit: the first copy is several hundred GB.
+
+### Restoring from the NAS
+
+1. Stop the stack: `docker compose down`.
+2. Run `./update` once on a new host first, so the folders, volumes and key exist, then `docker compose down` again.
+3. Copy each NAS folder back into the folder behind its volume, as root (`sudo docker volume inspect -f '{{ .Options.device }}' <volume>` gives the folder), for example:
+
+   ```sh
+   sudo rsync -a bk-abs@192.168.220.18:/volume2/Audiobooks/Audiobookshelf/config/ "$(sudo docker volume inspect -f '{{ .Options.device }}' bookshelf_config)/"
+   ```
+
+   Repeat for `Library/`, `Audiobookshelf/metadata/`, `Audiobookshelf/books/`, `Audiobookshelf/podcasts/` and `LibriSync/config/`.
+   Delete any `absdatabase.sqlite-wal`, `-shm`, `librisync.db-wal`, `server.db-wal` (and their `-shm`) left in the target folders first: the copied databases are complete on their own.
+4. Keep the LibriSync config root-only: `sudo chown -R root:root /data/librisync/config` and `sudo chmod 0700 /data/librisync/config`.
+5. Start the stack: `./update` (or `docker compose up -d`).
 
 [librisync]: https://github.com/Promises/librisync-server
 [librisync-changelog]: https://github.com/Promises/librisync-server/blob/main/CHANGELOG.md
