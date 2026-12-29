@@ -8,26 +8,44 @@ Settings can be overridden per host in a `.env` file next to `docker-compose.yml
 Copy [.env.example](.env.example) to `.env` and uncomment the values to change.
 The `.env` file is git-ignored and must never be committed.
 
-### Watchtower
+### Scheduled updates
 
-Watchtower checks for updated images on a schedule and removes superseded images after updating (`WATCHTOWER_CLEANUP` is enabled).
+`./update` installs and enables `audiobookshelf-update.timer`, which runs `./update` as root through `audiobookshelf-update.service` once an hour, at a fixed minute with no random delay.
+Nothing else updates the containers.
 
-| Variable              | Type   | Default       | Description                                              |
-| --------------------- | ------ | ------------- | -------------------------------------------------------- |
-| `WATCHTOWER_SCHEDULE` | string | `0 0 * * * *` | When to check for updates (6-field cron, seconds first). |
+Each run:
 
-The schedule uses Watchtower's 6-field cron format: `second minute hour day month weekday`.
-The default runs hourly, on the hour. To update at a different time on a host, for example daily at 03:30, set it in `.env`:
+1. Pulls the checkout (`git pull --ff-only`) and, when that brought new commits, re-runs the new `./update` once.
+2. When run by hand, or when the pull brought new commits, sets up the host first: firewall rules (and a firewall reload), storage folders and docker volumes.
+3. Pulls the images (`docker compose pull`) and runs `docker compose up -d --remove-orphans`, which recreates only the containers whose image or config changed, then removes dangling images (`docker image prune -f`).
+   A run with nothing new recreates nothing.
+4. When run by hand, or when the pull brought new commits, installs the [NAS backup](#nas-backup) units.
+5. Exits non-zero on any failure, so a failed run shows in `systemctl --failed`.
+
+A manual `./update` and the timer both hold `/run/audiobookshelf-update.lock`, so they never overlap: a manual run while the timer's run is active stops with an error, and a timer run while a manual one is active is skipped.
+As root, `./update` runs git as the checkout's owner, so the scheduled pull leaves no root-owned files in the checkout.
+
+| Variable        | Type   | Default                              | Description                                                                   |
+| --------------- | ------ | ------------------------------------ | ----------------------------------------------------------------------------- |
+| `UPDATE_MINUTE` | number | minute of `WATCHTOWER_SCHEDULE`, `0` | Minute past each hour (`0`-`59`) at which `audiobookshelf-update.timer` runs. |
+
+When `UPDATE_MINUTE` is unset, the minute comes from the minute field of an old `WATCHTOWER_SCHEDULE` still in `.env` (`0 17 * * * *` or `17 * * * *` gives minute `17`), so a host keeps its old Watchtower slot without an `.env` edit; with neither set, the timer runs on the hour.
+A schedule whose minute is not a single number stops `./update` before it changes anything: set `UPDATE_MINUTE` instead.
+After changing `UPDATE_MINUTE`, run `./update` to apply it.
+
+To update by hand and check the timer:
 
 ```sh
-WATCHTOWER_SCHEDULE="0 30 3 * * *"
+./update
+systemctl list-timers audiobookshelf-update.timer
+journalctl -u audiobookshelf-update.service --since -1d
 ```
 
 ## LibriSync Server
 
 [LibriSync Server][librisync] (GPL-3.0) downloads new Audible purchases into the Audiobookshelf library, replacing Libation.
 It runs as the `librisync` service, image `ghcr.io/promises/librisync-server`, pinned to a version.
-Watchtower does not update it (`com.centurylinklabs.watchtower.enable=false`): the project is young, so bump the tag in `docker-compose.yml` by PR.
+The scheduled update only re-pulls the pinned tag: the project is young, so bump the tag in `docker-compose.yml` by PR.
 
 | Setting                     | Value                                    | Why                                                                               |
 | --------------------------- | ---------------------------------------- | --------------------------------------------------------------------------------- |
