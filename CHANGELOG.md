@@ -18,6 +18,7 @@ Please ADD ALL Changes to the UNRELEASED SECTION and not a specific release
 ### Changed
 - `./update` runs `docker compose up -d --remove-orphans`, so removed containers leave the host too
 - Watchtower updates on a WATCHTOWER_SCHEDULE cron (default hourly) and removes superseded images
+- Replaced Watchtower with audiobookshelf-update.timer, an hourly ./update at UPDATE_MINUTE (#32)
 ### Deprecated
 ### Removed
 - Dozzle log viewer: logs now go to the journal and VictoriaLogs, so it duplicated that

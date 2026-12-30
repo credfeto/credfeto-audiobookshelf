@@ -1,97 +1,163 @@
-#! /bin/sh
-BASEDIR=$(dirname "$(readlink -f "$0")")
+#!/bin/sh
+
+# Brings Audiobookshelf and LibriSync up to date with this repo and their
+# images: pulls the checkout (re-running itself once if that changed it), then
+# pulls the images and recreates only the containers whose image or config
+# changed.
+#
+# Run it by hand as a user with sudo, or as root. audiobookshelf-update.timer
+# runs it as root every hour at UPDATE_MINUTE (see README.md, "Scheduled
+# updates"); this script installs and enables that timer itself. A manual run
+# and the timer never overlap: both hold /run/audiobookshelf-update.lock.
+#
+# A run from the timer with nothing new pulls, finds nothing to do and exits 0.
+# A manual run, or any run that pulled new commits, also sets up the host
+# (firewall rules, storage folders, docker volumes, the NAS backup units).
+# Any failure exits non-zero, so a failed scheduled run shows in
+# `systemctl --failed`.
+
+set -eu
 
 die() {
-    echo
-    echo "$@"
+    echo >&2
+    echo "$@" >&2
     exit 1
 }
 
+success() {
+    echo
+    echo "OK: $*"
+}
 
-git pull || die "Failed to get latest config"
+info() {
+    echo
+    echo "INFO: $*"
+}
 
+is_root() {
+    [ "$(id -u)" -eq 0 ]
+}
 
-## UI
-sudo firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address="10.0.0.0/8" port protocol="tcp" port="13378" accept'
-sudo firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address="192.168.0.0/16" port protocol="tcp" port="13378" accept'
-sudo firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address="172.16.0.0/20" port protocol="tcp" port="13378" accept'
+# Root (the timer) runs commands directly; anyone else goes through sudo.
+as_root() {
+    if is_root; then
+        "$@"
+    else
+        sudo "$@"
+    fi
+}
 
-## LibriSync: only the two reverse proxies may connect, not the whole LAN
-for proxy in 192.168.140.250 192.168.140.251; do
-    sudo firewall-cmd --permanent --add-rich-rule="rule family=\"ipv4\" source address=\"${proxy}/32\" port protocol=\"tcp\" port=\"8383\" accept" || die "Failed to add firewall rule for LibriSync"
-done
-
-# --permanent rules only take effect after a reload
-sudo firewall-cmd --reload || die "Failed to reload firewall"
-
-
-# Create storage
-[ -d "/data/bookshelf" ] || sudo mkdir /data/bookshelf
-[ -d "/data/bookshelf/config" ] || sudo mkdir /data/bookshelf/config
-[ -d "/data/bookshelf/metadata" ] || sudo mkdir /data/bookshelf/metadata
-[ -d "/data/bookshelf/audiobooks" ] || sudo mkdir /data/bookshelf/audiobooks
-[ -d "/data/bookshelf/books" ] || sudo mkdir /data/bookshelf/books
-[ -d "/data/bookshelf/podcasts" ] || sudo mkdir /data/bookshelf/podcasts
-
-# LibriSync /config holds the Audible device registration and store tokens
-# (secrets): root-only (0700), kept outside /data/bookshelf. Never read, copy
-# or back up its contents from here.
-[ -d "/data/librisync" ] || sudo mkdir /data/librisync
-sudo install -d -m 0700 -o root -g root /data/librisync/config || die "Failed to create LibriSync config folder"
-
-sudo docker volume create \
-  --opt type=none \
-  --opt o=bind \
-  --opt device=/data/bookshelf/config \
-  bookshelf_config
-
-sudo docker volume create \
-    --opt type=none \
-    --opt o=bind \
-    --opt device=/data/bookshelf/metadata \
-    bookshelf_metadata
-
-sudo docker volume create \
-  --opt type=none \
-  --opt o=bind \
-  --opt device=/data/bookshelf/audiobooks \
-  bookshelf_audiobooks
-
-sudo docker volume create \
-  --opt type=none \
-  --opt o=bind \
-  --opt device=/data/bookshelf/books \
-  bookshelf_books
-
-sudo docker volume create \
-  --opt type=none \
-  --opt o=bind \
-  --opt device=/data/bookshelf/podcasts \
-  bookshelf_podcasts
-
-sudo docker volume inspect librisync_config > /dev/null 2>&1 || \
-  sudo docker volume create \
-    --opt type=none \
-    --opt o=bind \
-    --opt device=/data/librisync/config \
-    librisync_config || die "Failed to create librisync_config volume"
-
-
-docker compose pull || die "Failed to pull images"
-docker compose up -d --remove-orphans || die "Failed to start containers"
-
-
-# --- NAS backup (backup/audiobookshelf-nas-backup); see README.md, "NAS backup".
+# The last assignment of $1 in .env, trimmed and without surrounding quotes.
 env_value() {
-    [ -f "$BASEDIR/.env" ] || return 0
-    grep -E "^[[:space:]]*$1[[:space:]]*=" "$BASEDIR/.env" | tail -n 1 | cut -d= -f2- | sed 's/^[[:space:]]*//;s/[[:space:]]*$//;s/^"//;s/"$//'
+    grep -E "^[[:space:]]*$1[[:space:]]*=" "${ENV_FILE}" 2>/dev/null | tail -n 1 | cut -d= -f2- |
+        sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'$/\1/"
+}
+
+# Prints the minute (00-59) audiobookshelf-update.timer fires at: UPDATE_MINUTE, else the
+# minute field of the host's old WATCHTOWER_SCHEDULE (a 6-field cron with
+# seconds, "0 17 * * * *", or a 5-field one, "17 * * * *"), so a host keeps its
+# old slot without an .env edit; else DEFAULT_UPDATE_MINUTE.
+update_minute() {
+    minute="$(env_value UPDATE_MINUTE)"
+    source_name="UPDATE_MINUTE"
+
+    if [ -z "${minute}" ]; then
+        schedule="$(env_value WATCHTOWER_SCHEDULE)"
+        source_name="WATCHTOWER_SCHEDULE"
+
+        # The fields hold '*', which must not glob.
+        set -f
+        # shellcheck disable=SC2086 # intentional word splitting into the cron fields
+        set -- ${schedule}
+        set +f
+
+        case "$#" in
+            6) minute="$2" ;;
+            5) minute="$1" ;;
+            0) minute="" ;;
+            *) die "WATCHTOWER_SCHEDULE in ${ENV_FILE} is not a 5 or 6 field cron expression - set UPDATE_MINUTE" ;;
+        esac
+    fi
+
+    if [ -z "${minute}" ]; then
+        minute="${DEFAULT_UPDATE_MINUTE}"
+        source_name="the default"
+    fi
+
+    case "${minute}" in
+        [0-9]) minute="0${minute}" ;;
+        [0-5][0-9]) ;;
+        *) die "The update minute from ${source_name} is '${minute}', not a single minute 0-59 - set UPDATE_MINUTE in ${ENV_FILE}" ;;
+    esac
+
+    printf '%s\n' "${minute}"
+}
+
+# Runs git in the checkout. As root, git runs as the checkout's owner, so a
+# scheduled pull neither trips git's safe.directory ownership check nor leaves
+# root-owned files in .git that a later pull by that user could not replace.
+repo_git() {
+    if is_root && [ "${REPO_OWNER}" != "root" ]; then
+        command -v runuser >/dev/null 2>&1 || die "runuser is required to run git as ${REPO_OWNER}"
+        owner_home="$(getent passwd "${REPO_OWNER}" | cut -d: -f6)"
+        [ -n "${owner_home}" ] || die "Could not find the home directory of ${REPO_OWNER}"
+        runuser -u "${REPO_OWNER}" -- env HOME="${owner_home}" git -C "${BASEDIR}" "$@"
+    else
+        git -C "${BASEDIR}" "$@"
+    fi
+}
+
+# Installs a unit file when it differs from the installed one. Prints its name
+# when it changed.
+install_unit() {
+    source_file="$1"
+    unit="$2"
+    target="${SYSTEMD_DIR}/${unit}"
+
+    if [ -f "${target}" ] && cmp -s "${source_file}" "${target}"; then
+        return
+    fi
+
+    as_root install -m 644 "${source_file}" "${target}" || die "Failed to install ${target}"
+    printf '%s\n' "${unit}"
+}
+
+ensure_update_timer() {
+    minute="$(update_minute)"
+
+    as_root ln -sfn "${SELF}" "${UPDATE_LINK}" || die "Failed to link ${UPDATE_LINK}"
+
+    timer_tmp="$(mktemp "${TMPDIR:-/tmp}/audiobookshelf-update.timer.XXXXXX")" || die "Failed to create a temporary file"
+    trap 'rm -f "${timer_tmp}"' EXIT HUP INT TERM
+    sed -e "s|@UPDATE_MINUTE@|${minute}|g" "${BASEDIR}/systemd/audiobookshelf-update.timer" > "${timer_tmp}" ||
+        die "Failed to render audiobookshelf-update.timer"
+
+    changed="$(install_unit "${BASEDIR}/systemd/audiobookshelf-update.service" audiobookshelf-update.service)"
+    changed="${changed}$(install_unit "${timer_tmp}" audiobookshelf-update.timer)"
+
+    rm -f "${timer_tmp}"
+    trap - EXIT HUP INT TERM
+
+    if [ -n "${changed}" ]; then
+        info "Installing audiobookshelf-update.timer (hourly at minute ${minute})"
+        as_root systemctl daemon-reload || die "Failed to reload systemd"
+        as_root systemctl enable audiobookshelf-update.timer >/dev/null 2>&1 || die "Failed to enable audiobookshelf-update.timer"
+        # Restarting the timer leaves a running audiobookshelf-update.service alone.
+        as_root systemctl restart audiobookshelf-update.timer || die "Failed to start audiobookshelf-update.timer"
+        return
+    fi
+
+    as_root systemctl is-enabled --quiet audiobookshelf-update.timer ||
+        as_root systemctl enable audiobookshelf-update.timer >/dev/null 2>&1 || die "Failed to enable audiobookshelf-update.timer"
+    as_root systemctl is-active --quiet audiobookshelf-update.timer ||
+        as_root systemctl start audiobookshelf-update.timer || die "Failed to start audiobookshelf-update.timer"
 }
 
 # The folder behind a docker volume: the backup reads the folders, not the
 # volumes, so it never has to talk to docker.
 volume_dir() {
     # Runs in $(...), so report on stderr: die's stdout would be captured.
-    DIR=$(sudo docker volume inspect -f '{{ .Options.device }}' "$1") || {
+    DIR=$(as_root docker volume inspect -f '{{ .Options.device }}' "$1") || {
         echo "Failed to read the folder of the $1 volume" >&2
         return 1
     }
@@ -112,7 +178,7 @@ volume_dir() {
 # The host folder bind-mounted at /audiobooks in the audiobookshelf service,
 # as docker-compose.yml says: the library is a direct bind mount, not a volume.
 library_dir() {
-    DIR=$(docker compose config --format json | python3 -c '
+    DIR=$(as_root docker compose config --format json | python3 -c '
 import json, sys
 config = json.load(sys.stdin)
 for mount in config["services"]["audiobookshelf"].get("volumes", []):
@@ -134,47 +200,185 @@ for mount in config["services"]["audiobookshelf"].get("volumes", []):
     printf '%s\n' "$DIR"
 }
 
-NAS_KEY="$BASEDIR/ssh/id_abs_nas"
-if [ ! -f "$NAS_KEY" ]; then
-    install -d -m 700 "$BASEDIR/ssh" || die "Failed to create $BASEDIR/ssh"
-    ssh-keygen -q -t ed25519 -N '' -C "audiobookshelf-nas-backup@$(uname -n)" -f "$NAS_KEY" || die "Failed to create the NAS backup key"
+# Creates a bind-mounted docker volume for a folder when it does not exist yet.
+ensure_volume() {
+    name="$1"
+    device="$2"
+
+    as_root docker volume inspect "$name" > /dev/null 2>&1 && return 0
+    as_root docker volume create \
+        --opt type=none \
+        --opt o=bind \
+        --opt device="$device" \
+        "$name" > /dev/null || die "Failed to create the $name volume"
+}
+
+# Firewall rules, storage folders and docker volumes. Runs before compose on a
+# manual run or when the repo changed, so an hourly run never reloads the
+# firewall.
+configure_host() {
+    info "Configuring the firewall"
+
+    ## UI
+    for subnet in 10.0.0.0/8 192.168.0.0/16 172.16.0.0/20; do
+        as_root firewall-cmd --permanent --add-rich-rule="rule family=\"ipv4\" source address=\"${subnet}\" port protocol=\"tcp\" port=\"13378\" accept" || die "Failed to add firewall rule for the UI"
+    done
+
+    ## LibriSync: only the two reverse proxies may connect, not the whole LAN
+    for proxy in 192.168.140.250 192.168.140.251; do
+        as_root firewall-cmd --permanent --add-rich-rule="rule family=\"ipv4\" source address=\"${proxy}/32\" port protocol=\"tcp\" port=\"8383\" accept" || die "Failed to add firewall rule for LibriSync"
+    done
+
+    # --permanent rules only take effect after a reload
+    as_root firewall-cmd --reload || die "Failed to reload firewall"
+
+    info "Creating storage"
+    for dir in /data/bookshelf /data/bookshelf/config /data/bookshelf/metadata /data/bookshelf/audiobooks /data/bookshelf/books /data/bookshelf/podcasts; do
+        [ -d "$dir" ] || as_root mkdir "$dir" || die "Failed to create $dir"
+    done
+
+    # LibriSync /config holds the Audible device registration and store tokens
+    # (secrets): root-only (0700), kept outside /data/bookshelf. Never read, copy
+    # or back up its contents from here.
+    [ -d "/data/librisync" ] || as_root mkdir /data/librisync || die "Failed to create /data/librisync"
+    as_root install -d -m 0700 -o root -g root /data/librisync/config || die "Failed to create LibriSync config folder"
+
+    ensure_volume bookshelf_config /data/bookshelf/config
+    ensure_volume bookshelf_metadata /data/bookshelf/metadata
+    ensure_volume bookshelf_audiobooks /data/bookshelf/audiobooks
+    ensure_volume bookshelf_books /data/bookshelf/books
+    ensure_volume bookshelf_podcasts /data/bookshelf/podcasts
+    ensure_volume librisync_config /data/librisync/config
+}
+
+# --- NAS backup (backup/audiobookshelf-nas-backup); see README.md, "NAS backup".
+# Runs after compose (it reads the library bind mount and the volumes) on a
+# manual run or when the repo changed.
+configure_backup() {
+    NAS_KEY="$BASEDIR/ssh/id_abs_nas"
+    if [ ! -f "$NAS_KEY" ]; then
+        install -d -m 700 "$BASEDIR/ssh" || die "Failed to create $BASEDIR/ssh"
+        ssh-keygen -q -t ed25519 -N '' -C "audiobookshelf-nas-backup@$(uname -n)" -f "$NAS_KEY" || die "Failed to create the NAS backup key"
+    fi
+
+    ABS_LIBRARY_DIR=$(library_dir) || exit 1
+    ABS_METADATA_DIR=$(volume_dir bookshelf_metadata) || exit 1
+    ABS_CONFIG_DIR=$(volume_dir bookshelf_config) || exit 1
+    ABS_BOOKS_DIR=$(volume_dir bookshelf_books) || exit 1
+    ABS_PODCASTS_DIR=$(volume_dir bookshelf_podcasts) || exit 1
+    LIBRISYNC_CONFIG_DIR=$(volume_dir librisync_config) || exit 1
+    # Defaults: keep in sync with backup/audiobookshelf-nas-backup.
+    ABS_NAS_HOST=$(env_value ABS_NAS_HOST)
+    ABS_NAS_USER=$(env_value ABS_NAS_USER)
+    ABS_NAS_PATH=$(env_value ABS_NAS_PATH)
+
+    as_root install -m 755 "$BASEDIR/backup/audiobookshelf-nas-backup" /usr/local/bin/audiobookshelf-nas-backup || die "Failed to install the NAS backup script"
+    as_root install -d -m 755 /etc/credfeto-audiobookshelf || die "Failed to create /etc/credfeto-audiobookshelf"
+    printf 'ABS_LIBRARY_DIR=%s\nABS_METADATA_DIR=%s\nABS_CONFIG_DIR=%s\nABS_BOOKS_DIR=%s\nABS_PODCASTS_DIR=%s\nLIBRISYNC_CONFIG_DIR=%s\nABS_NAS_HOST=%s\nABS_NAS_USER=%s\nABS_NAS_PATH=%s\n' \
+        "$ABS_LIBRARY_DIR" \
+        "$ABS_METADATA_DIR" \
+        "$ABS_CONFIG_DIR" \
+        "$ABS_BOOKS_DIR" \
+        "$ABS_PODCASTS_DIR" \
+        "$LIBRISYNC_CONFIG_DIR" \
+        "${ABS_NAS_HOST:-192.168.220.18}" \
+        "${ABS_NAS_USER:-bk-abs}" \
+        "${ABS_NAS_PATH:-/volume2/Audiobooks}" |
+        as_root tee /etc/credfeto-audiobookshelf/audiobookshelf-nas-backup.env > /dev/null || die "Failed to write the NAS backup settings"
+    sed -e "s|@REPO_DIR@|$BASEDIR|" \
+        -e "s|@SOURCE_DIRS@|$ABS_LIBRARY_DIR $ABS_METADATA_DIR $ABS_CONFIG_DIR $ABS_BOOKS_DIR $ABS_PODCASTS_DIR $LIBRISYNC_CONFIG_DIR|" \
+        "$BASEDIR/systemd/audiobookshelf-nas-backup.service" |
+        as_root tee /etc/systemd/system/audiobookshelf-nas-backup.service > /dev/null || die "Failed to install audiobookshelf-nas-backup.service"
+    as_root install -m 644 "$BASEDIR/systemd/audiobookshelf-nas-backup.timer" /etc/systemd/system/audiobookshelf-nas-backup.timer || die "Failed to install audiobookshelf-nas-backup.timer"
+    as_root systemctl daemon-reload || die "Failed to reload systemd"
+    as_root systemctl enable audiobookshelf-nas-backup.timer > /dev/null 2>&1 || die "Failed to enable audiobookshelf-nas-backup.timer"
+    # restart, not just enable --now: an already-active timer keeps its old
+    # schedule otherwise.
+    as_root systemctl restart audiobookshelf-nas-backup.timer || die "Failed to start audiobookshelf-nas-backup.timer"
+
+    echo
+    echo "NAS backup public key (add it to ${ABS_NAS_USER:-bk-abs}'s authorized_keys on the NAS):"
+    cat "$NAS_KEY.pub"
+}
+
+SELF="$(readlink -f "$0")"
+BASEDIR="$(dirname "${SELF}")"
+ENV_FILE="${BASEDIR}/.env"
+# Keep in sync with systemd/audiobookshelf-update.service.
+LOCK_FILE="/run/audiobookshelf-update.lock"
+UPDATE_LINK="/usr/local/sbin/audiobookshelf-update"
+SYSTEMD_DIR="/etc/systemd/system"
+DEFAULT_UPDATE_MINUTE="00"
+
+# --- One run at a time. audiobookshelf-update.service takes the lock itself and sets
+# AUDIOBOOKSHELF_UPDATE_LOCKED; a manual run takes it here and runs this script again
+# under it.
+if [ "${AUDIOBOOKSHELF_UPDATE_LOCKED:-}" != "1" ]; then
+    command -v flock >/dev/null 2>&1 || die "flock is required"
+
+    if ! is_root; then
+        # Only root can create files in /run; anyone can lock an existing one.
+        command -v sudo >/dev/null 2>&1 || die "sudo is required"
+        sudo touch "${LOCK_FILE}" || die "Failed to create ${LOCK_FILE}"
+    fi
+
+    lock_status=0
+    AUDIOBOOKSHELF_UPDATE_LOCKED=1 flock -n -E 75 "${LOCK_FILE}" "${SELF}" "$@" || lock_status=$?
+    [ "${lock_status}" -ne 75 ] || die "Another update is already running (${LOCK_FILE} is locked)"
+    exit "${lock_status}"
 fi
 
-ABS_LIBRARY_DIR=$(library_dir) || exit 1
-ABS_METADATA_DIR=$(volume_dir bookshelf_metadata) || exit 1
-ABS_CONFIG_DIR=$(volume_dir bookshelf_config) || exit 1
-ABS_BOOKS_DIR=$(volume_dir bookshelf_books) || exit 1
-ABS_PODCASTS_DIR=$(volume_dir bookshelf_podcasts) || exit 1
-LIBRISYNC_CONFIG_DIR=$(volume_dir librisync_config) || exit 1
-# Defaults: keep in sync with backup/audiobookshelf-nas-backup.
-ABS_NAS_HOST=$(env_value ABS_NAS_HOST)
-ABS_NAS_USER=$(env_value ABS_NAS_USER)
-ABS_NAS_PATH=$(env_value ABS_NAS_PATH)
+info "Script dir: ${BASEDIR}"
 
-sudo install -m 755 "$BASEDIR/backup/audiobookshelf-nas-backup" /usr/local/bin/audiobookshelf-nas-backup || die "Failed to install the NAS backup script"
-sudo install -d -m 755 /etc/credfeto-audiobookshelf || die "Failed to create /etc/credfeto-audiobookshelf"
-printf 'ABS_LIBRARY_DIR=%s\nABS_METADATA_DIR=%s\nABS_CONFIG_DIR=%s\nABS_BOOKS_DIR=%s\nABS_PODCASTS_DIR=%s\nLIBRISYNC_CONFIG_DIR=%s\nABS_NAS_HOST=%s\nABS_NAS_USER=%s\nABS_NAS_PATH=%s\n' \
-    "$ABS_LIBRARY_DIR" \
-    "$ABS_METADATA_DIR" \
-    "$ABS_CONFIG_DIR" \
-    "$ABS_BOOKS_DIR" \
-    "$ABS_PODCASTS_DIR" \
-    "$LIBRISYNC_CONFIG_DIR" \
-    "${ABS_NAS_HOST:-192.168.220.18}" \
-    "${ABS_NAS_USER:-bk-abs}" \
-    "${ABS_NAS_PATH:-/volume2/Audiobooks}" |
-    sudo tee /etc/credfeto-audiobookshelf/audiobookshelf-nas-backup.env > /dev/null || die "Failed to write the NAS backup settings"
-sed -e "s|@REPO_DIR@|$BASEDIR|" \
-    -e "s|@SOURCE_DIRS@|$ABS_LIBRARY_DIR $ABS_METADATA_DIR $ABS_CONFIG_DIR $ABS_BOOKS_DIR $ABS_PODCASTS_DIR $LIBRISYNC_CONFIG_DIR|" \
-    "$BASEDIR/systemd/audiobookshelf-nas-backup.service" |
-    sudo tee /etc/systemd/system/audiobookshelf-nas-backup.service > /dev/null || die "Failed to install audiobookshelf-nas-backup.service"
-sudo install -m 644 "$BASEDIR/systemd/audiobookshelf-nas-backup.timer" /etc/systemd/system/audiobookshelf-nas-backup.timer || die "Failed to install audiobookshelf-nas-backup.timer"
-sudo systemctl daemon-reload || die "Failed to reload systemd"
-sudo systemctl enable audiobookshelf-nas-backup.timer > /dev/null 2>&1 || die "Failed to enable audiobookshelf-nas-backup.timer"
-# restart, not just enable --now: an already-active timer keeps its old
-# schedule otherwise.
-sudo systemctl restart audiobookshelf-nas-backup.timer || die "Failed to start audiobookshelf-nas-backup.timer"
+cd "${BASEDIR}" || die "Could not change to ${BASEDIR}"
 
-echo
-echo "NAS backup public key (add it to ${ABS_NAS_USER:-bk-abs}'s authorized_keys on the NAS):"
-cat "$NAS_KEY.pub"
+command -v git >/dev/null 2>&1 || die "git is required"
+command -v docker >/dev/null 2>&1 || die "docker is required"
+is_root || command -v sudo >/dev/null 2>&1 || die "sudo is required"
+
+REPO_OWNER="$(stat -c %U "${BASEDIR}/.git")" || die "Could not find the owner of ${BASEDIR}/.git"
+
+# --- Pull the checkout; a run that changed it re-runs itself once, so the
+# rest of the run is the new script.
+if [ "${AUDIOBOOKSHELF_UPDATE_PULLED:-}" != "1" ]; then
+    info "Updating repo"
+    before="$(repo_git rev-parse HEAD)" || die "Failed to read the current commit"
+    repo_git pull --ff-only --quiet || die "Failed to pull latest changes"
+    after="$(repo_git rev-parse HEAD)" || die "Failed to read the current commit"
+
+    if [ "${before}" != "${after}" ]; then
+        info "Repo updated from ${before} to ${after}; re-running the new ./update"
+        exec env AUDIOBOOKSHELF_UPDATE_PULLED=1 AUDIOBOOKSHELF_UPDATE_CHANGED=1 "${SELF}" "$@"
+    fi
+fi
+
+# Fail before changing anything when the timer's minute is invalid.
+update_minute >/dev/null || exit 1
+
+# --- Host setup runs on a manual run or when the repo changed; a scheduled
+# run with no new commits only pulls images and recreates what changed.
+SETUP_HOST=0
+if [ "${AUDIOBOOKSHELF_UPDATE_CHANGED:-}" = "1" ] || [ "${AUDIOBOOKSHELF_UPDATE_TRIGGER:-manual}" != "timer" ]; then
+    SETUP_HOST=1
+    configure_host
+fi
+
+# --- Bring the stack up to date: up -d recreates only the containers whose
+# image or config changed, and --remove-orphans removes containers of services
+# no longer in docker-compose.yml (the old watchtower).
+info "Updating docker"
+as_root docker compose pull --quiet || die "Failed to pull images"
+as_root docker compose up -d --remove-orphans || die "Failed to start containers"
+
+# A pull that moves a tag leaves the previous image dangling once up -d
+# recreates the container. Prune only dangling images (no -a), so nothing in
+# use and nothing tagged is removed.
+as_root docker image prune -f > /dev/null || die "Failed to prune dangling docker images"
+
+if [ "$SETUP_HOST" = "1" ]; then
+    configure_backup
+fi
+
+ensure_update_timer
+
+success "Update complete"

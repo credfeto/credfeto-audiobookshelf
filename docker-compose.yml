@@ -1,16 +1,5 @@
 ---
 services:
-  watchtower:
-    image: nickfedor/watchtower:latest
-    container_name: watchtower
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
-    restart: always
-    environment:
-      WATCHTOWER_NOTIFICATIONS_HOSTNAME: audiobookshelf
-      WATCHTOWER_CLEANUP: "true"
-      WATCHTOWER_SCHEDULE: "${WATCHTOWER_SCHEDULE:-0 0 * * * *}"
-
   audiobookshelf:
     container_name: audiobookshelf
     restart: always
@@ -31,7 +20,7 @@ services:
       - "13378:80"
     environment:
       - TZ=Europe/London
-      # Do NOT set ROUTER_BASE_PATH="" here — see #8/#9. It changes the
+      # Do NOT set ROUTER_BASE_PATH="" here (see #8/#9). It changes the
       # server's routing to root, but the ghcr.io/advplyr/audiobookshelf
       # image ships a statically pre-built client (/app/client/dist) with
       # /audiobookshelf hardcoded into every asset path, the socket.io
@@ -45,10 +34,8 @@ services:
     container_name: librisync
     restart: always
     # Pinned on purpose: the project is young, so updates must be deliberate.
-    # Watchtower must not update it (label below); bump the tag by PR instead.
+    # ./update only re-pulls this tag; bump the tag by PR instead.
     image: ghcr.io/promises/librisync-server:0.3.0
-    labels:
-      com.centurylinklabs.watchtower.enable: "false"
     volumes:
       # /config holds the Audible device registration and store tokens:
       # secrets. Root-only on the host; only the NAS backup copies it (README).
