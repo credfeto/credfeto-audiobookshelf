@@ -20,7 +20,7 @@ services:
       - "13378:80"
     environment:
       - TZ=Europe/London
-      # Do NOT set ROUTER_BASE_PATH="" here — see #8/#9. It changes the
+      # Do NOT set ROUTER_BASE_PATH="" here (see #8/#9). It changes the
       # server's routing to root, but the ghcr.io/advplyr/audiobookshelf
       # image ships a statically pre-built client (/app/client/dist) with
       # /audiobookshelf hardcoded into every asset path, the socket.io
